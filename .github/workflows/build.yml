@@ -1,63 +1,96 @@
-
-name: Build AMJAD PS4 PKG
+name: Build AMJAD PS4 Homebrew PKG
 
 on:
-  workflow_dispatch:
   push:
     branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  build-ps4-pkg:
     runs-on: ubuntu-24.04
-
     steps:
-      - name: Checkout repository
+      - name: Checkout project
         uses: actions/checkout@v4
 
-      - name: Extract project ZIP
+      - name: Install host dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip
-          ZIP_FILE=$(find . -maxdepth 1 -iname '*.zip' -type f | head -n 1)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "Project ZIP not found"
+          sudo apt-get install -y clang lld llvm make curl python3 unzip
+
+      - name: Download and verify OpenOrbis PS4 Toolchain v0.5.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/openorbis"
+          curl -fL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/openorbis-toolchain.tar.gz" \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          echo "3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526  $RUNNER_TEMP/openorbis-toolchain.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/openorbis-toolchain.tar.gz" -C "$HOME/openorbis"
+          TOOLCHAIN_ROOT="$(find "$HOME/openorbis" -type f -name link.x -printf '%h\n' -quit)"
+          if [[ -z "$TOOLCHAIN_ROOT" ]]; then
+            echo "ERROR: link.x was not found after extracting OpenOrbis."
+            find "$HOME/openorbis" -maxdepth 4 -type d -print
             exit 1
           fi
-          mkdir -p extracted
-          unzip -q "$ZIP_FILE" -d extracted
-          test -f extracted/AMJAD-THE-BEGINNING/Makefile
+          echo "OpenOrbis root: $TOOLCHAIN_ROOT"
+          echo "OO_PS4_TOOLCHAIN=$TOOLCHAIN_ROOT" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_ROOT=$TOOLCHAIN_ROOT" >> "$GITHUB_ENV"
 
-      - name: Install dependencies
+      - name: Install OpenOrbis libc++ headers
+        shell: bash
         run: |
-          sudo apt-get install -y clang lld llvm make curl python3
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 2 \
+            https://github.com/OpenOrbis/llvm-project/releases/latest/download/libcxx-full.tar.gz \
+            -o "$RUNNER_TEMP/libcxx-full.tar.gz"
+          tar -xzf "$RUNNER_TEMP/libcxx-full.tar.gz" -C "$TOOLCHAIN_ROOT"
+          if [[ ! -f "$TOOLCHAIN_ROOT/include/c++/v1/cstdint" ]]; then
+            echo "ERROR: libc++ archive did not provide include/c++/v1/cstdint."
+            find "$TOOLCHAIN_ROOT" -path '*/c++/v1/cstdint' -print
+            exit 1
+          fi
 
-      - name: Install OpenSSL
+      - name: Install Linux PKG publishing tool
+        shell: bash
         run: |
-          curl -fsSL -o /tmp/libssl1.1.deb \
-            http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
-          sudo dpkg -i /tmp/libssl1.1.deb || sudo apt-get install -f -y
+          set -euo pipefail
+          mkdir -p "$TOOLCHAIN_ROOT/bin/linux"
+          curl -fL --retry 3 --retry-delay 2 \
+            https://github.com/maxton/LibOrbisPkg/releases/download/v0.2/PkgTool.Core-linux-x64-0.2.231.zip \
+            -o "$RUNNER_TEMP/PkgTool.Core-linux-x64.zip"
+          unzip -o "$RUNNER_TEMP/PkgTool.Core-linux-x64.zip" -d "$TOOLCHAIN_ROOT/bin/linux"
+          chmod +x "$TOOLCHAIN_ROOT/bin/linux/PkgTool.Core"
+          test -x "$TOOLCHAIN_ROOT/bin/linux/PkgTool.Core"
+          test -x "$TOOLCHAIN_ROOT/bin/linux/create-fself"
 
-      - name: Install OpenOrbis
+      - name: Check toolchain layout
         run: |
-          mkdir -p "$HOME/openorbis"
-          curl -fsSL -o /tmp/toolchain.tar.gz \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
-          echo "3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526  /tmp/toolchain.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/toolchain.tar.gz -C "$HOME/openorbis"
-          echo "OO_PS4_TOOLCHAIN=$HOME/openorbis/PS4Toolchain" >> "$GITHUB_ENV"
+          set -euo pipefail
+          test -f "$OO_PS4_TOOLCHAIN/link.x"
+          test -f "$OO_PS4_TOOLCHAIN/include/c++/v1/cstdint"
+          test -x "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
+          test -x "$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core"
+          "$OO_PS4_TOOLCHAIN/bin/linux/PkgTool.Core" --help || true
 
-      - name: Build PS4 PKG
-        working-directory: extracted/AMJAD-THE-BEGINNING
+      - name: Compile and package application
         run: |
-          chmod +x scripts/*.sh
+          set -euo pipefail
+          chmod +x scripts/build_pkg.sh scripts/verify_build.sh
           ./scripts/build_pkg.sh
-          ./scripts/verify_build.sh
 
-      - name: Upload PKG
+      - name: Verify package outputs
+        run: ./scripts/verify_build.sh
+
+      - name: Upload PKG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AMJAD-THE-BEGINNING-PS4
+          name: AMJAD-THE-BEGINNING-PS4-PKG
           path: |
-            extracted/AMJAD-THE-BEGINNING/*.pkg
-            extracted/AMJAD-THE-BEGINNING/build/pkg/eboot.bin
+            IV0000-AMJD00001_00-AMJADTHEBEGIN001.pkg
+            build/pkg/eboot.bin
           if-no-files-found: error
